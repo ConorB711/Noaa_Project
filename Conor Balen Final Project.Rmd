@@ -1,0 +1,281 @@
+---
+title: "Public Health, Geographic, Seasonal, and Economic Impacts of Severe Weather in the United States (2024)"
+author: "Conor Balen"
+date: "12-1-2026"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Synopsis
+
+This report looks at the 2024 National Oceanic and Atmospheric Administration (NOAA) Storm Events Database to help local officials plan for severe weather. I loaded the raw 2024 Details, Fatalities, and Locations tables directly into R and merged them using the EVENT_ID column. To measure health impacts, I added up direct and indirect deaths and injuries across different storm types. I also counted events by state to see where severe weather happens most often, and tracked monthly totals to find the busiest times of the year for emergency crews. Finally, I converted text-based property and crop damage estimates into dollar amounts across both storm types and states. The data shows that tornadoes and heat cause the most harm to people, while hurricanes and flash floods lead to multi-billion-dollar financial losses.
+
+---
+
+## Data Processing
+
+### 1. Loading Libraries and Raw Data
+We begin by loading the `tidyverse` suite for data manipulation and visualization. The raw `.csv.gz` files downloaded from NOAA are read directly into R without prior external modification.
+
+```{r load-data}
+library(tidyverse)
+library(scales)
+
+# Load raw compressed CSV files directly from working directory
+details <- read_csv("StormEvents_details-ftp_v1.0_d2024_c20261119.csv.gz")
+fatalities <- read_csv("StormEvents_fatalities-ftp_v1.0_d2024_c20261119.csv.gz")
+locations <- read_csv("StormEvents_locations-ftp_v1.0_d2024_c20261119.csv.gz")
+```
+
+### 2. Joining the Datasets
+According to the NOAA Storm Data Bulk Format documentation, `EVENT_ID` is the primary database key linking the Details, Locations, and Fatalities tables. Because a single event can have multiple fatality records or multiple geographic coordinates, a direct many-to-many join would duplicate injury and damage figures. 
+
+To preserve data integrity while creating the required `StormEvents_joined_data` dataset, we aggregate location coordinates and fatality demographics by `EVENT_ID` before joining them to the primary `details` table.
+
+```{r join-data}
+# Summarizing fatalities per event to prevent row duplication
+fatalities_summary <- fatalities %>%
+  group_by(EVENT_ID) %>%
+  summarise(
+    fatality_records = n(),
+    avg_fatality_age = mean(FATALITY_AGE, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Summarizing primary location coordinates per event
+locations_summary <- locations %>%
+  group_by(EVENT_ID) %>%
+  summarise(
+    location_count = n(),
+    mean_lat = mean(LATITUDE, na.rm = TRUE),
+    mean_lon = mean(LONGITUDE, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Creating the joined dataset and export to directory
+StormEvents_joined_data <- details %>%
+  left_join(fatalities_summary, by = "EVENT_ID") %>%
+  left_join(locations_summary, by = "EVENT_ID")
+
+write_csv(StormEvents_joined_data, "StormEvents_joined_data.csv")
+```
+
+### 3. Data Transformations for Analysis
+To evaluate population health and economic damage, we perform two key transformations:
+1. Total Casualties: Combine `INJURIES_DIRECT`, `INJURIES_INDIRECT`, `DEATHS_DIRECT`, and `DEATHS_INDIRECT` into a unified metric.
+2. Economic Damage Conversion: In the NOAA database, `DAMAGE_PROPERTY` and `DAMAGE_CROPS` are stored as strings with alphabetical multipliers (`K` = thousands, `M` = millions, `B` = billions). We parse these strings into numeric dollar values.
+
+Missing damage estimates or values that cannot be converted to numbers are assigned zero for calculating reported economic losses, which may underestimate actual losses when estimates are unavailable. The MONTH_NAME variable is also converted to a factor with levels in calendar order so that seasonal trends are displayed chronologically rather than alphabetically.
+```{r transform-data}
+# Helper function to convert damage strings (e.g., "10.00K") to numeric dollars
+parse_damage <- function(x) {
+  x <- toupper(trimws(x))
+  num <- as.numeric(str_extract(x, "^[0-9.]+"))
+  mult <- case_when(
+    str_detect(x, "K$") ~ 1e3,
+    str_detect(x, "M$") ~ 1e6,
+    str_detect(x, "B$") ~ 1e9,
+    TRUE ~ 1
+  )
+  replace_na(num * mult, 0)
+}
+
+storm_clean <- StormEvents_joined_data %>%
+  mutate(
+    TOTAL_DEATHS = DEATHS_DIRECT + DEATHS_INDIRECT,
+    TOTAL_INJURIES = INJURIES_DIRECT + INJURIES_INDIRECT,
+    TOTAL_CASUALTIES = TOTAL_DEATHS + TOTAL_INJURIES,
+    PROP_DMG_USD = parse_damage(DAMAGE_PROPERTY),
+    CROP_DMG_USD = parse_damage(DAMAGE_CROPS),
+    TOTAL_DMG_USD = PROP_DMG_USD + CROP_DMG_USD,
+    MONTH_NAME = factor(MONTH_NAME, levels = month.name)
+  )
+```
+
+---
+
+## Results
+
+### Question 1: Most Harmful Event Types to Population Health
+To assist emergency managers in prioritizing life-safety resources, we rank the top 10 severe weather events by combined fatalities and injuries.
+
+```{r q1-health, fig.width=10, fig.height=6}
+health_impact <- storm_clean %>%
+  group_by(EVENT_TYPE) %>%
+  summarise(
+    Fatalities = sum(TOTAL_DEATHS, na.rm = TRUE),
+    Injuries = sum(TOTAL_INJURIES, na.rm = TRUE),
+    Total = sum(TOTAL_CASUALTIES, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Total)) %>%
+  slice_head(n = 10)
+
+health_long <- health_impact %>%
+  pivot_longer(cols = c(Fatalities, Injuries), names_to = "Metric", values_to = "Count")
+
+ggplot(health_long, aes(x = reorder(EVENT_TYPE, Total), y = Count, fill = Metric)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("Fatalities" = "#d95f02", "Injuries" = "#7570b3")) +
+  labs(
+    title = "Figure 1: Top 10 Weather Events Harming Population Health (2024)",
+    subtitle = "Combined direct and indirect fatalities and injuries across the United States",
+    x = "Weather Event Type",
+    y = "Total Number of People Affected",
+    fill = "Impact Type"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+Key Takeaway: Across the United States in 2024, Tornadoes caused the highest total number of casualties with 711 people affected (658 injuries and 53 fatalities), followed by Heat (392 total casualties; 219 fatalities, 173 injuries) and Excessive Heat (353 total casualties; 253 fatalities, 100 injuries). Notably, while tornadoes drive the sharpest surge in acute non-fatal injuries, heat-related events and flash floods (118 fatalities) account for the highest loss of life—demonstrating that municipal managers must balance rapid trauma response with public cooling centers and flood warning systems.
+
+### Question 2: Geographic Distribution by State
+Next, we identify which states experience the highest volume of severe weather events and examine the single most frequent event type within those top states.
+
+```{r q2-states, fig.width=10, fig.height=6}
+top_states <- storm_clean %>%
+  count(STATE, EVENT_TYPE) %>%
+  group_by(STATE) %>%
+  mutate(State_Total = sum(n)) %>%
+  ungroup() %>%
+  filter(STATE %in% (distinct(., STATE, State_Total) %>% slice_max(State_Total, n = 10) %>% pull(STATE)))
+
+# Identify top event per state for labeling
+dominant_event <- top_states %>%
+  group_by(STATE) %>%
+  slice_max(n, n = 1, with_ties = FALSE)
+
+ggplot(dominant_event, aes(x = reorder(STATE, State_Total), y = State_Total, fill = EVENT_TYPE)) +
+  geom_col() +
+  geom_text(aes(label = paste0(EVENT_TYPE, " (", n, ")")), hjust = -0.05, size = 3.5) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.35))) +
+  labs(
+    title = "Figure 2: Top 10 States by Total Storm Events & Their Most Frequent Hazard (2024)",
+    subtitle = "Bar length shows total state events; labels indicate the #1 most frequent event type",
+    x = "State",
+    y = "Total Recorded Storm Events",
+    fill = "Dominant Event Type"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+California (2,588 events, mostly High Wind), Kansas (2,572 events), and Illinois (2,568 events) had the most severe weather events in 2024. Across almost all of the top Plains and Midwest states—like Kansas (1,043), Illinois (959), Missouri (723), and Iowa (659)—Thunderstorm Wind was the number one hazard. Because wind events happen so often in these states, local emergency managers should focus heavily on wind damage prep and keeping the power grid reliable.
+
+### Question 3: Seasonal Patterns by Month
+Understanding seasonality allows municipalities to pre-position equipment and staffing ahead of peak months. Here we examine the monthly distribution of the top 6 most common severe weather events nationwide.
+
+```{r q3-months, fig.width=11, fig.height=6}
+top_6_events <- storm_clean %>%
+  count(EVENT_TYPE, sort = TRUE) %>%
+  slice_head(n = 6) %>%
+  pull(EVENT_TYPE)
+
+monthly_trends <- storm_clean %>%
+  filter(EVENT_TYPE %in% top_6_events) %>%
+  count(MONTH_NAME, EVENT_TYPE)
+  
+
+ggplot(monthly_trends, aes(x = MONTH_NAME, y = n, group = EVENT_TYPE, color = EVENT_TYPE)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 2) +
+  scale_x_discrete(labels = month.abb) +
+  labs(
+    title = "Figure 3: Monthly Frequency of the Top 6 Severe Weather Events (2024)",
+    subtitle = "Seasonal distribution highlighting spring/summer convective peaks vs. winter hazards",
+    x = "Month",
+    y = "Number of Recorded Events",
+    color = "Event Type"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+Key Takeaway: Severe weather in 2024 followed clear cycles across the United States. Warm-season storms were the most frequent hazards overall, led by Thunderstorm Wind (peaking in May with 4,638 events) and Hail (peaking in May with 3,244 events), followed by Flash Floods (peaking in August with 935 events) and late-season Drought (peaking in November with 648 events). In contrast, cold-season hazards peaked at the start of the year, with Winter Weather (1,584 events) and High Wind (674 events) both reaching their highest counts in January. For municipal emergency managers, this seasonal split means shifting resources from winter road clearing, cold-weather sheltering, and wind-damage response in January to severe storm alerts, power restoration, and flood readiness from May through August.
+
+### Question 4: Economic Impact of Severe Weather
+The fourth research question examines which event types and states experienced the greatest combined property and crop damage in 2024 and whether the most costly events also caused the most deaths and injuries.
+
+```{r q4-economy, fig.width=10, fig.height=6}
+econ_impact <- storm_clean %>%
+  group_by(EVENT_TYPE) %>%
+  summarise(
+    Property = sum(PROP_DMG_USD, na.rm = TRUE) / 1e9,
+    Crops = sum(CROP_DMG_USD, na.rm = TRUE) / 1e9,
+    Total_Billions = Property + Crops,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Total_Billions)) %>%
+  slice_head(n = 10)
+
+econ_long <- econ_impact %>%
+  pivot_longer(cols = c(Property, Crops), names_to = "Sector", values_to = "Billions")
+
+ggplot(econ_long, aes(x = reorder(EVENT_TYPE, Total_Billions), y = Billions, fill = Sector)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = dollar_format(suffix = "B")) +
+  scale_fill_manual(values = c("Property" = "#1b9e77", "Crops" = "#e7298a")) +
+  labs(
+    title = "Figure 4: Top 10 Most Economically Costly Weather Events (2024)",
+    subtitle = "Estimated property and crop damage in billions of U.S. dollars",
+    x = "Weather Event Type",
+    y = "Estimated Damage (Billions USD)",
+    fill = "Damage Sector"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+Economic losses in 2024 came mostly from coastal storms and flooding. Hurricane (Typhoon) events cost the most at $6.81 billion ($5.30 billion in property damage and $1.51 billion in crop losses), followed by Flash Floods ($3.24 billion), Tropical Storms ($2.16 billion), and Tornadoes ($1.73 billion). Looking at Figure 1 next to Figure 4 shows an important difference for local budget planning: heat waves and tornadoes are the biggest threats to human safety, while hurricanes and flooding cause the heaviest financial damage to property and crops.
+
+```{r fig5-state-economy, fig.width=10, fig.height=6}
+state_econ <- storm_clean %>%
+  group_by(STATE) %>%
+  summarise(
+    Property = sum(PROP_DMG_USD, na.rm = TRUE) / 1e9,
+    Crops = sum(CROP_DMG_USD, na.rm = TRUE) / 1e9,
+    Total_Billions = Property + Crops,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Total_Billions)) %>%
+  slice_head(n = 10)
+
+state_econ_long <- state_econ %>%
+  pivot_longer(cols = c(Property, Crops), names_to = "Sector", values_to = "Billions")
+
+ggplot(state_econ_long, aes(x = reorder(STATE, Total_Billions), y = Billions, fill = Sector)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = dollar_format(suffix = "B")) +
+  scale_fill_manual(values = c("Property" = "#1b9e77", "Crops" = "#e7298a")) +
+  labs(
+    title = "Figure 5: Top 10 States by Total Economic Damage (2024)",
+    subtitle = "Combined property and crop damage in billions of U.S. dollars",
+    x = "State",
+    y = "Estimated Damage (Billions USD)",
+    fill = "Damage Sector"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+Comparing Figure 2 and Figure 5 shows that the states with the most frequent storms (like California, Kansas, and Illinois) are not the ones taking the biggest financial hit. In 2024, the three states with the highest combined property and crop losses were Florida ($7.60 billion total, including $7.19 billion in property damage and $0.42 billion in crop losses), Georgia ($2.81 billion total, with $1.59 billion in property damage and $1.22 billion in crop losses), and North Carolina ($2.14 billion, almost all from property damage). Frequent wind and hail storms push up event counts across the Plains and Midwest, while the worst dollar losses hit southeastern states dealing with hurricanes, tropical storms, and major flooding.
+
+---
+
+## Data Sources
+
+* **NOAA Storm Events Database (2024 CSV Files):** [National Centers for Environmental Information (NCEI) Storm Events Directory](https://www.ncei.noaa.gov/pub/data/swdi/stormevents/csvfiles/) — `StormEvents_details-ftp_v1.0_d2024_c20261119.csv.gz`, `StormEvents_fatalities-ftp_v1.0_d20261119.csv.gz`, and `StormEvents_locations-ftp_v1.0_d2024_c20261119.csv.gz`.
+* **Database Schema & Variable Definitions:** [NOAA Storm Data Bulk CSV Format Documentation (PDF)](https://www.ncei.noaa.gov/pub/data/swdi/stormevents/csvfiles/Storm-Data-Bulk-csv-Format.pdf).
+
+
+
+
+
+
